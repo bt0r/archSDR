@@ -1,0 +1,335 @@
+#!/bin/bash
+# Menu radio (rofi, Hyprland / HyDE) : lance une app SDR à la fois, la clé est libérée avant chaque lancement.
+# Raccourci : SUPER + D (~/.config/hypr/radio-menu.lua). Réglages : ~/.config/radio-menu/radio.conf
+pkill -f "rofi -dmenu -p radio" && exit 0
+
+CONF_DIR=~/.config/radio-menu
+# shellcheck source=/dev/null
+[ -f "$CONF_DIR/radio.conf" ] && . "$CONF_DIR/radio.conf"
+SDR_DEVICE=${SDR_DEVICE:-0}          # index ou n° de série présélectionné
+SDR_GAIN=${SDR_GAIN:-40}
+TAR1090_URL=${TAR1090_URL:-http://localhost/tar1090/}
+AUTORX_URL=${AUTORX_URL:-http://localhost:5000}
+TERMINAL=${TERMINAL:-kitty}
+ROFI_THEME=$CONF_DIR/radio.rasi
+THEME=(-theme "$ROFI_THEME")
+PROMPT_STR='mainbox { children: [ inputbar, listview ]; } listview { enabled: false; }'
+
+has() { command -v "$1" >/dev/null 2>&1; }
+mark() { has "$1" || echo "  (non installé)"; }
+missing() { rofi -e "$1 n'est pas installé" "${THEME[@]}"; exit 0; }
+notify() { notify-send -a Radio "$@" 2>/dev/null; }
+browse() { (sleep "${2:-0}"; xdg-open "$1" >/dev/null 2>&1) & }
+
+# Services systemd (readsb, auto_rx) : sans agent polkit, un terminal demande le mot de passe sudo
+svc() {  # svc start|stop <unit>
+  systemctl --no-ask-password "$1" "$2" 2>/dev/null && return 0
+  "$TERMINAL" --class radio-sudo --title "Radio · $1 $2" -e sudo systemctl "$1" "$2"
+  if [ "$1" = start ]; then systemctl is-active -q "$2"; else ! systemctl is-active -q "$2"; fi
+}
+
+# Clés RTL-SDR branchées : index <tab> n° de série <tab> nom
+list_sdrs() { timeout 5 rtl_test -t 2>&1 | sed -n 's/^ *\([0-9]\+\): *\(.*\), SN: *\(.*\)$/\1\t\3\t\2/p'; }
+# Clé à utiliser, demandée seulement s'il y en a plusieurs. Définit DEV_INDEX, DEV_SERIAL, DEV_NAME.
+DEV_INDEX="" DEV_SERIAL="" DEV_NAME=""
+pick_sdr() {
+  local sdrs=() lines=() sel=0 i idx ser name
+  free_sdr_quiet   # rtl_test ne voit pas une clé déjà ouverte
+  mapfile -t sdrs < <(list_sdrs)
+  if [ ${#sdrs[@]} -eq 0 ]; then rofi -e "Aucune clé RTL-SDR détectée" "${THEME[@]}"; exit 0; fi
+  for i in "${!sdrs[@]}"; do
+    IFS=$'\t' read -r idx ser name <<< "${sdrs[i]}"
+    lines+=("$name · SN $ser")
+    { [ "$idx" = "$SDR_DEVICE" ] || [ "$ser" = "$SDR_DEVICE" ]; } && sel=$i
+  done
+  if [ ${#sdrs[@]} -gt 1 ]; then
+    sel=$(printf '%s\n' "${lines[@]}" | rofi -dmenu -p sdr -no-custom -format i -selected-row "$sel" \
+      -mesg "Quelle clé ?" "${THEME[@]}" -theme-str "listview { lines: ${#sdrs[@]}; }")
+    [ -z "$sel" ] && exit 0
+  fi
+  IFS=$'\t' read -r DEV_INDEX DEV_SERIAL DEV_NAME <<< "${sdrs[sel]}"
+}
+
+# Arrête tout ce qui tient une clé (sauf les services, voir free_sdr)
+free_sdr_quiet() {
+  pkill -x gqrx; pkill -x sdrpp; pkill -x satdump-ui; pkill -x satdump
+  pkill -x rtl_433; pkill -x rtl_fm; pkill -x rtl_power; pkill -x acarsdec; pkill -x dumpvdl2; pkill -x direwolf
+  pkill -x AIS-catcher; pkill -x rtl_airband; pkill -x welle-io
+  pkill -f "$HOME/.local/bin/radio-scan"
+  close_decoders
+  radio-audio stop
+  sleep 0.5
+}
+free_sdr() {
+  free_sdr_quiet
+  systemctl is-active -q readsb && svc stop readsb
+  systemctl is-active -q auto_rx && svc stop auto_rx
+  sleep 0.5
+}
+# Décodeurs audio : ils suivent le câble virtuel (leurs réglages sont réécrits avant chaque lancement)
+close_decoders() {
+  pkill -x wsjtx; pkill -x js8call; pkill -x qsstv; pkill -x fldigi
+  for _ in $(seq 25); do pgrep -x '(wsjtx|js8call|qsstv|fldigi)' >/dev/null || break; sleep 0.2; done
+}
+# Décodeur texte dans un terminal qui reste ouvert à la fin
+term() {
+  BANNER="À l'écoute sur $3 — les messages s'affichent ci-dessous dès qu'ils sont décodés" \
+    setsid -f "$TERMINAL" --class radio-term --title "$1" bash -c 'echo "$BANNER"; echo; '"$2"'; read -rp "Entrée pour fermer"' >/dev/null 2>&1
+}
+# Modes audio : rtl_fm démodule dans le câble virtuel (radio-audio), entrée par défaut tant qu'il tourne
+audio_rx() {  # audio_rx <MHz> <usb|lsb|am|fm> <libellé>
+  local rate=12000 extra=""
+  [ "$2" = fm ] && rate=24000
+  # Sous 24 MHz : la Blog V4 a un convertisseur HF intégré, une R820T (V3...) a besoin de l'échantillonnage direct Q
+  if awk -v f="$1" 'BEGIN { exit !(f < 24) }'; then
+    case $DEV_NAME in *"Blog V4"*) ;; *) extra="-E direct2" ;; esac
+  fi
+  radio-audio start
+  echo "$3" > "${XDG_RUNTIME_DIR:-/tmp}/radio-mode"
+  setsid -f bash -c "rtl_fm -d ${DEV_INDEX:-$SDR_DEVICE} -M $2 -f ${1}M -s $rate -g $SDR_GAIN $extra - 2>/dev/null \
+    | pw-cat --playback --raw --target radio_sdr --rate $rate --channels 1 --format s16 - 2>/dev/null" >/dev/null 2>&1
+}
+need_audio() {
+  has rtl_fm || missing rtl_fm
+  for t in pw-loopback pw-cat pw-dump wpctl; do has "$t" || missing "$t (PipeWire)"; done
+}
+start_app() { pgrep -x "$1" >/dev/null || setsid -f "$1" >/dev/null 2>&1; }
+# pick <prompt> <lignes...> : petit sous-menu, affiche l'index choisi
+pick() {
+  local prompt=$1; shift
+  printf '%s\n' "$@" | rofi -dmenu -p "$prompt" -i -no-custom -format i "${THEME[@]}" -theme-str "listview { lines: $#; }"
+}
+ask() { rofi -dmenu -p "$1" "${@:2}" "${THEME[@]}" -theme-str "$PROMPT_STR" </dev/null; }
+custom_rx() {
+  local f m
+  f=$(ask "Fréquence (MHz)" | tr ',' '.')
+  [[ $f =~ ^[0-9]+(\.[0-9]+)?$ ]] || exit 0
+  m=$(printf '%s\n' usb lsb am fm | rofi -dmenu -p Démodulation -no-custom "${THEME[@]}" -theme-str 'listview { lines: 4; }')
+  [ -n "$m" ] && audio_rx "$f" "$m" "$1"
+}
+
+# Réglages des décodeurs, écrits avant leur lancement : entrée = câble virtuel, aucun envoi en ligne
+ini_set() {  # ini_set <fichier> <section> <clé=valeur>...
+  python3 - "$@" <<'INI'
+import configparser, os, sys
+path, section, pairs = os.path.expanduser(sys.argv[1]), sys.argv[2], sys.argv[3:]
+os.makedirs(os.path.dirname(path), exist_ok=True)
+c = configparser.RawConfigParser(); c.optionxform = str
+c.read(path)
+for kv in pairs:
+    k, v = kv.split("=", 1)
+    s, k = (k.split("/", 1) if "/" in k else (section, k))
+    if not c.has_section(s):
+        c.add_section(s)
+    c.set(s, k, v)
+with open(path, "w") as f:
+    c.write(f, space_around_delimiters=False)
+INI
+}
+fldigi_prepare() {
+  python3 - <<'FLDIGI'
+import os, re
+path = os.path.expanduser("~/.fldigi/fldigi_def.xml")
+os.makedirs(os.path.dirname(path), exist_ok=True)
+want = {"AUDIOIO": "2", "PULSESERVER": "", "PSKREPAUTO": "0", "PSKREP_AUTOSTART": "0"}   # 2 = PulseAudio
+xml = open(path).read() if os.path.exists(path) else '<?xml version="1.0" encoding="UTF-8"?>\n<FLDIGI_DEFS>\n</FLDIGI_DEFS>\n'
+for tag, value in want.items():
+    if re.search(r"<%s>.*?</%s>" % (tag, tag), xml, re.S):
+        xml = re.sub(r"<%s>.*?</%s>" % (tag, tag), "<%s>%s</%s>" % (tag, value, tag), xml, flags=re.S)
+    else:
+        xml = xml.replace("</FLDIGI_DEFS>", "<%s>%s</%s>\n</FLDIGI_DEFS>" % (tag, value, tag))
+open(path, "w").write(xml)
+FLDIGI
+}
+
+# ACARS / VDL2 : texte dans le terminal + JSON vers ACARS Hub (127.0.0.1:5550 / 5555)
+ACARS_CMD() { echo "acarsdec -e --output full:file --output json:udp:host=127.0.0.1,port=5550 -g $SDR_GAIN --rtlsdr $DEV_INDEX 131.525 131.725 131.825"; }
+VDL2_CMD() {
+  echo "dumpvdl2 --output decoded:text:file:path=- --output decoded:json:udp:address=127.0.0.1,port=5555" \
+    "--rtlsdr $DEV_INDEX --gain $SDR_GAIN 136725000 136775000 136875000 136975000"
+}
+ACARSHUB_IMAGE=ghcr.io/sdr-enthusiasts/docker-acarshub:latest
+has_acarshub() { has docker && docker image inspect "$ACARSHUB_IMAGE" >/dev/null 2>&1; }
+acarshub_start() {
+  systemctl is-active -q docker || svc start docker || return 1
+  if ! docker container inspect acarshub >/dev/null 2>&1; then
+    mkdir -p ~/.local/share/acarshub
+    docker create --name acarshub --restart no \
+      -p 127.0.0.1:8080:80 -p 127.0.0.1:5550:5550/udp -p 127.0.0.1:5555:5555/udp \
+      --add-host host.docker.internal:host-gateway \
+      --tmpfs /database:exec,size=64M --tmpfs /run:exec,size=64M --tmpfs /var/log:size=64M \
+      -v "$HOME/.local/share/acarshub:/run/acars" \
+      -e TZ="$(timedatectl show -p Timezone --value 2>/dev/null || echo Etc/UTC)" \
+      -e ENABLE_ACARS=true -e ACARS_CONNECTIONS=udp -e ENABLE_VDLM=true -e VDLM_CONNECTIONS=udp \
+      -e DB_SAVEALL=true -e MIN_LOG_LEVEL=3 \
+      -e ENABLE_ADSB=true -e ADSB_URL="http://host.docker.internal/tar1090/data/aircraft.json" \
+      "$ACARSHUB_IMAGE" >/dev/null || return 1
+  fi
+  docker start acarshub >/dev/null
+}
+
+# RTLSDR-Airband : canaux de ~/.config/radio-menu/rtl_airband.conf (demandés une fois), joués sur la sortie audio
+airband_conf() {
+  local conf=$CONF_DIR/rtl_airband.conf f
+  if [ ! -f "$conf" ]; then
+    f=$(ask "Fréquences aviation (MHz)" -filter "121.500" \
+      -mesg "Tour, approche, ATIS de ton aérodrome, séparées par des espaces (121.500 = détresse)" \
+      -theme-str 'mainbox { children: [ inputbar, message, listview ]; }' | tr ',' ' ')
+    f=$(grep -oE '[0-9]+(\.[0-9]+)?' <<< "$f" | paste -sd, - | sed 's/,/, /g')
+    [ -z "$f" ] && exit 0
+    cat > "$conf" <<AIRBAND
+# RTLSDR-Airband, écrit par radio-menu. Modifiable : le menu ne remplace que "index" par la clé choisie.
+# Syntaxe : https://github.com/rtl-airband/RTLSDR-Airband/wiki
+devices:
+({
+  type = "rtlsdr";
+  index = 0;
+  gain = 25;
+  mode = "scan";
+  channels:
+  ({
+    freqs = ( $f );
+    modulation = "am";
+    outputs: ({ type = "pulse"; stream_name = "Airband"; });
+  });
+});
+AIRBAND
+  fi
+  sed "s/^\( *\)index *=.*;/\1index = ${DEV_INDEX:-0};/" "$conf" > "${XDG_RUNTIME_DIR:-/tmp}/rtl_airband.conf"
+}
+
+# --- Menu, groupé par usage. Les lignes "#" sont des titres (gras) ; les choisir réaffiche le menu.
+LISTEN_STATE=$(radio-audio listening && echo " · ON")
+ITEMS=(
+  "#" "AVIONS ET BATEAUX"
+  adsb "ADS-B · carte des avions (tar1090)$(mark readsb)"
+  acars "ACARS · messages avions$(mark acarsdec)"
+  vdl2 "VDL2 · messages avions$(mark dumpvdl2)"
+  acarshub "ACARS Hub · messages avions dans le navigateur$(has_acarshub || echo "  (non installé)")"
+  airband "Bande aviation · écouter les pilotes (RTLSDR-Airband)$(mark rtl_airband)"
+  ais "AIS · bateaux (AIS-catcher)$(mark AIS-catcher)"
+  "#" "RÉCEPTEURS"
+  gqrx "GQRX$(mark gqrx)"
+  sdrpp "SDR+‌+$(mark sdrpp)"   # ZWNJ: pas de ligature « ++ »
+  dab "DAB+ · radio numérique (welle.io)$(mark welle-io)"
+  scan "Scanner de bande · carte d’activité$(mark rtl_power)"
+  listen "Écouter le signal$LISTEN_STATE"
+  "#" "SATELLITES ET MÉTÉO"
+  satdump "SatDump · satellites météo$(mark satdump-ui)"
+  gpredict "Gpredict · passages de satellites$(mark gpredict)"
+  sondes "Radiosondes · ballons météo (auto_rx)$([ -f /opt/radiosonde_auto_rx/auto_rx/auto_rx.py ] || echo "  (non installé)")"
+  "#" "RADIOAMATEUR"
+  aprs "APRS · stations radioamateur$(mark direwolf)"
+  ft8 "FT8 / FT4 · numérique radioamateur (WSJT-X)$(mark wsjtx)"
+  js8 "JS8Call · messages texte radioamateur$(mark js8call)"
+  sstv "SSTV · images (QSSTV)$(mark qsstv)"
+  fldigi "Morse, RTTY, NAVTEX (fldigi)$(mark fldigi)"
+  "#" "CAPTEURS"
+  ism "Capteurs 433 MHz (rtl_433)$(mark rtl_433)"
+  "#" ""
+  stop "Tout arrêter · libérer la clé"
+)
+markup_escape() { sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g' <<< "$1"; }
+IDS=(); LABELS=()
+for ((i = 0; i < ${#ITEMS[@]}; i += 2)); do
+  IDS+=("${ITEMS[i]}")
+  if [ "${ITEMS[i]}" = "#" ]; then LABELS+=("<b>$(markup_escape "${ITEMS[i + 1]}")</b>")
+  else LABELS+=("   $(markup_escape "${ITEMS[i + 1]}")"); fi
+done
+ROW=1
+while :; do
+  CHOICE=$(printf '%s\n' "${LABELS[@]}" | rofi -dmenu -p radio -i -no-custom -markup-rows -format i \
+    -selected-row "$ROW" "${THEME[@]}" -theme-str "listview { lines: ${#LABELS[@]}; }")
+  [ -z "$CHOICE" ] && exit 0
+  [ "${IDS[$CHOICE]}" != "#" ] && break
+  ROW=$((CHOICE + 1))
+done
+
+case ${IDS[$CHOICE]} in
+  adsb) has readsb || missing readsb; free_sdr_quiet
+     svc start readsb || { rofi -e "Impossible de démarrer readsb" "${THEME[@]}"; exit 0; }
+     browse "$TAR1090_URL" 2 ;;
+  acars) has acarsdec || missing acarsdec; pick_sdr; free_sdr
+     term "ACARS" "$(ACARS_CMD)" "131.525 / 131.725 / 131.825 MHz" ;;
+  vdl2) has dumpvdl2 || missing dumpvdl2; pick_sdr; free_sdr
+     term "VDL2" "$(VDL2_CMD)" "136.725 - 136.975 MHz" ;;
+  acarshub) has_acarshub || missing "ACARS Hub (image Docker)"
+     k=$(pick "ACARS Hub" "VDL2 · messages avions$(mark dumpvdl2)" "ACARS · messages avions$(mark acarsdec)"); [ -z "$k" ] && exit 0
+     if [ "$k" = 0 ]; then has dumpvdl2 || missing dumpvdl2; else has acarsdec || missing acarsdec; fi
+     acarshub_start || { rofi -e "Impossible de démarrer ACARS Hub (docker)" "${THEME[@]}"; exit 0; }
+     pick_sdr; free_sdr
+     if [ "$k" = 0 ]; then term "VDL2" "$(VDL2_CMD)" "136.725 - 136.975 MHz (http://localhost:8080)"
+     else term "ACARS" "$(ACARS_CMD)" "131.525 / 131.725 / 131.825 MHz (http://localhost:8080)"; fi
+     browse http://localhost:8080 15 ;;
+  airband) has rtl_airband || missing RTLSDR-Airband; pick_sdr; airband_conf; free_sdr
+     term "Airband" "rtl_airband -f -e -c '${XDG_RUNTIME_DIR:-/tmp}/rtl_airband.conf'" \
+       "$(sed -n 's/^ *freqs *= *( *\(.*[^ ]\) *);.*/\1/p' "$CONF_DIR/rtl_airband.conf" | head -1) MHz" ;;
+  # -X off : sinon AIS-catcher partage ce qu'il reçoit avec aiscatcher.org
+  ais) has AIS-catcher || missing AIS-catcher; pick_sdr; free_sdr
+     term "AIS" "AIS-catcher -d:$DEV_INDEX -gr TUNER $SDR_GAIN -N 8100 -X off" "161.975 / 162.025 MHz (http://localhost:8100)"
+     browse http://localhost:8100 6 ;;
+  gqrx) has gqrx || missing GQRX; free_sdr; setsid -f gqrx >/dev/null 2>&1 ;;
+  sdrpp) has sdrpp || missing SDR++; free_sdr; setsid -f sdrpp >/dev/null 2>&1 ;;
+  dab) has welle-io || missing welle.io; free_sdr; setsid -f welle-io >/dev/null 2>&1 ;;
+  scan) has rtl_power || missing rtl_power
+     # Plans de bande de la région UIT 1 (France)
+     SCAN=("87.5 108" "118 137" "144 146" "430 440" "446 446.2" "433.05 434.79" "863 870" "0.5 30")
+     SCAN_N=("FM" "Aviation" "2 m" "70 cm" "PMR446" "ISM 433" "ISM 868" "HF (Blog V4)")
+     L=(); for i in "${!SCAN[@]}"; do read -r a b <<< "${SCAN[i]}"; L+=("${SCAN_N[i]} · $a - $b MHz"); done
+     k=$(pick scan "${L[@]}" "Autre plage…"); [ -z "$k" ] && exit 0
+     if [ "$k" -lt "${#SCAN[@]}" ]; then read -r a b <<< "${SCAN[k]}"
+     else
+       r=$(ask "Plage (MHz), ex. 430-440" | tr ',' '.')
+       [[ $r =~ ^\ *([0-9]+(\.[0-9]+)?)\ *-\ *([0-9]+(\.[0-9]+)?)\ *$ ]] || exit 0
+       a=${BASH_REMATCH[1]} b=${BASH_REMATCH[3]}
+       awk -v a="$a" -v b="$b" 'BEGIN { exit !(b > a) }' || exit 0
+     fi
+     pick_sdr
+     if awk -v f="$a" 'BEGIN { exit !(f < 24) }'; then
+       case $DEV_NAME in *"Blog V4"*) ;; *) rofi -e "Sous 24 MHz, le scanner a besoin d’une RTL-SDR Blog V4" "${THEME[@]}"; exit 0 ;; esac
+     fi
+     free_sdr
+     term "Scan" "radio-scan ${DEV_INDEX:-$SDR_DEVICE} $SDR_GAIN $a $b 60" "$a - $b MHz" ;;
+  listen) radio-audio listen || rofi -e "Lance d’abord un mode audio (FT8, JS8Call, SSTV, fldigi)" "${THEME[@]}" ;;
+  satdump) has satdump-ui || missing SatDump; free_sdr; setsid -f satdump-ui >/dev/null 2>&1 ;;
+  gpredict) has gpredict || missing Gpredict; start_app gpredict ;;
+  sondes) [ -f /opt/radiosonde_auto_rx/auto_rx/auto_rx.py ] || missing radiosonde_auto_rx; free_sdr
+     svc start auto_rx || { rofi -e "Impossible de démarrer auto_rx" "${THEME[@]}"; exit 0; }
+     browse "$AUTORX_URL" 15 ;;
+  aprs) has direwolf || missing direwolf; has rtl_fm || missing rtl_fm
+     k=$(pick APRS "APRS · 144.800 MHz" "ISS · 145.825 MHz"); [ -z "$k" ] && exit 0
+     F=144.800; [ "$k" = 1 ] && F=145.825
+     pick_sdr; free_sdr
+     term "APRS" "rtl_fm -d $DEV_INDEX -f ${F}M -s 24000 -g $SDR_GAIN - | direwolf -c $CONF_DIR/direwolf.conf -r 24000 -D 1 -t 0 -" "$F MHz" ;;
+  ft8) has wsjtx || missing WSJT-X; need_audio
+     F=(144.174 50.313 28.074 21.074 14.074 7.074 14.080 7.0475)
+     M=(FT8 FT8 FT8 FT8 FT8 FT8 FT4 FT4)
+     N=("2 m" "6 m" "10 m" "15 m" "20 m" "40 m" "20 m" "40 m")
+     L=(); for i in "${!F[@]}"; do L+=("${M[i]} · ${N[i]} · ${F[i]} MHz"); done
+     k=$(pick FT8 "${L[@]}"); [ -z "$k" ] && exit 0
+     pick_sdr; free_sdr; audio_rx "${F[k]}" usb "${M[k]}"
+     ini_set ~/.config/WSJT-X.ini Configuration "Common/Mode=${M[k]}" PSKReporter=false SoundInName=radio_sdr_in
+     start_app wsjtx ;;
+  js8) has js8call || missing JS8Call; need_audio
+     F=(144.178 50.318 28.078 14.078 10.130 7.078 3.578)
+     N=("2 m" "6 m" "10 m" "20 m" "30 m" "40 m" "80 m")
+     L=(); for i in "${!F[@]}"; do L+=("${N[i]} · ${F[i]} MHz"); done
+     k=$(pick JS8 "${L[@]}"); [ -z "$k" ] && exit 0
+     pick_sdr; free_sdr; audio_rx "${F[k]}" usb JS8
+     ini_set ~/.config/JS8Call.ini Configuration SoundInName=radio_sdr_in PSKReporter=false SpotToAPRS=false AutoreplyOnAtStartup=false
+     start_app js8call ;;
+  sstv) has qsstv || missing QSSTV; need_audio
+     k=$(pick SSTV "ISS · 145.800 MHz · FM" "20 m · 14.230 MHz · USB" "Autre fréquence…"); [ -z "$k" ] && exit 0
+     pick_sdr; free_sdr
+     case $k in 0) audio_rx 145.800 fm SSTV ;; 1) audio_rx 14.230 usb SSTV ;; *) custom_rx SSTV ;; esac
+     ini_set ~/.config/ON4QZ/qsstv_9.0.conf SOUND pulseSelected=true alsaSelected=false soundRoutingInput=0
+     start_app qsstv ;;
+  fldigi) has fldigi || missing fldigi; need_audio
+     k=$(pick fldigi "NAVTEX · 518 kHz" "CW · 20 m · 14.025 MHz" "RTTY · 20 m · 14.083 MHz" "Autre fréquence…"); [ -z "$k" ] && exit 0
+     pick_sdr; free_sdr
+     case $k in 0) audio_rx 0.517 usb NAVTEX ;; 1) audio_rx 14.0244 usb CW ;; 2) audio_rx 14.082 usb RTTY ;; *) custom_rx fldigi ;; esac
+     fldigi_prepare; start_app fldigi ;;
+  ism) has rtl_433 || missing rtl_433; pick_sdr; free_sdr; term "433 MHz" "rtl_433 -d $DEV_INDEX -f 433.92M" "433.92 MHz" ;;
+  stop) free_sdr; has docker && docker stop acarshub >/dev/null 2>&1
+     notify "Radio" "Tout est arrêté, la clé est libre" ;;
+esac

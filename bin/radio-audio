@@ -1,0 +1,54 @@
+#!/bin/bash
+# Virtual audio cable between the SDR (rtl_fm) and the audio decoders (WSJT-X, JS8Call, QSSTV, fldigi).
+#   radio-audio start      create the cable and make it the default input (the previous one is remembered)
+#   radio-audio stop       remove the cable (and the listening), restore the default input
+#   radio-audio listen     toggle hearing the cable on the default output
+#   radio-audio listening  exit 0 while listening
+STATE="${XDG_RUNTIME_DIR:-/tmp}/radio-audio"
+SINK=radio_sdr          # rtl_fm plays here (pw-cat --target)
+SOURCE=radio_sdr_in     # decoders record from here
+LISTEN=radio_listen     # copy of the cable to the default output
+
+node_id() {  # node_id <node.name> -> PipeWire object id
+  pw-dump 2>/dev/null | python3 -c "
+import json, sys
+for o in json.load(sys.stdin):
+    if o.get('type') == 'PipeWire:Interface:Node' and o.get('info', {}).get('props', {}).get('node.name') == '$1':
+        print(o['id']); break"
+}
+
+case $1 in
+  start)
+    if [ -z "$(node_id "$SOURCE")" ]; then
+      wpctl inspect @DEFAULT_AUDIO_SOURCE@ 2>/dev/null | awk -F'"' '/node.name/ { print $2; exit }' > "$STATE.previous"
+      setsid -f pw-loopback --channels 1 \
+        --capture-props="media.class=Audio/Sink node.name=$SINK node.description=Radio-SDR-out" \
+        --playback-props="media.class=Audio/Source node.name=$SOURCE node.description=Radio-SDR" \
+        >/dev/null 2>&1
+      for _ in $(seq 20); do [ -n "$(node_id "$SOURCE")" ] && break; sleep 0.2; done
+    fi
+    id=$(node_id "$SOURCE")
+    [ -n "$id" ] && wpctl set-default "$id"
+    ;;
+  stop)
+    prev=$(cat "$STATE.previous" 2>/dev/null)
+    pkill -f "pw-loopback .*node.name=$LISTEN"
+    pkill -f "pw-loopback .*node.name=$SINK"
+    if [ -n "$prev" ]; then
+      id=$(node_id "$prev")
+      [ -n "$id" ] && wpctl set-default "$id"
+    fi
+    rm -f "$STATE.previous"
+    ;;
+  listen)
+    if pkill -f "pw-loopback .*node.name=$LISTEN"; then exit 0; fi
+    [ -n "$(node_id "$SOURCE")" ] || exit 1
+    setsid -f pw-loopback --channels 1 -C "$SOURCE" \
+      --capture-props="node.name=$LISTEN node.description=Radio-listen node.dont-reconnect=true" \
+      --playback-props="node.name=$LISTEN-out node.description=Radio-SDR" >/dev/null 2>&1
+    ;;
+  listening)
+    pgrep -f "pw-loopback .*node.name=$LISTEN" >/dev/null ;;
+  *)
+    echo "usage: radio-audio start|stop|listen|listening" >&2; exit 1 ;;
+esac

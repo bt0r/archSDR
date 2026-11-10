@@ -1,0 +1,25 @@
+/* radio-menu: HyDE colors (wallbash, ~/.config/rofi/theme.rasi) */
+@theme "~/.config/rofi/theme.rasi"
+* {
+    font:             "JetBrainsMono Nerd Font 11";
+    background-color: transparent;
+    text-color:       @main-fg;
+}
+window {
+    location: center; anchor: center;
+    width: 40em;
+    padding: 0.8em;
+    border: 2px; border-radius: 12px;
+    border-color: @main-br;
+    background-color: @main-bg;
+}
+mainbox  { children: [ inputbar, message, listview ]; spacing: 0.6em; }
+inputbar { children: [ prompt, entry ]; spacing: 0.6em; padding: 0.4em 0.6em; border-radius: 8px; background-color: @main-br; }
+prompt   { text-color: @select-bg; }
+entry    { placeholder: ""; cursor-color: @main-fg; }
+message  { padding: 0.4em 0.6em; border-radius: 8px; background-color: @main-br; }
+textbox  { text-color: @main-fg; }
+listview { scrollbar: false; fixed-height: false; dynamic: true; spacing: 0; }
+element  { padding: 0.15em 0.6em; border-radius: 6px; }
+element selected.normal, element selected.active { background-color: @select-bg; text-color: @select-fg; }
+element-text { background-color: inherit; text-color: inherit; }
